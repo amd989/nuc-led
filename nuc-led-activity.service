@@ -1,0 +1,15 @@
+[Unit]
+Description=NUC LED software disk-activity light
+After=local-fs.target
+
+[Service]
+Type=simple
+# Edit the options with: sudo systemctl edit nuc-led-activity
+# (add an empty "ExecStart=" line, then your own ExecStart=... line)
+ExecStart=/usr/local/sbin/nuc-led-activity --leds hdd,rgb --color red
+Restart=on-failure
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

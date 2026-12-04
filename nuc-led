@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Control the LEDs on an Intel NUC8 Bean Canyon (NUC8i5BEK / BECFL BIOS) from Linux.
+
+The BIOS's official WMI LED methods (\\AMW0.WMAA -> GLED/SLED) are stubs that always
+return "not supported". The embedded controller, however, reads its LED settings live
+from a BIOS->EC mailbox in memory (\\_SB.EH2R at 0xFE410500, see the DSDT), so this
+tool writes that mailbox through /dev/mem. Needs root.
+
+LEDs:
+  power  the power button LED (dual colour: blue/amber)
+  rgb    the RGB LED header on the motherboard (BIOS: "RGB LED"; DSDT: "ring" LED),
+         7-colour palette
+  hdd    the front-panel HDD LED (BIOS: "HDD LED"), multi-colour
+
+Each LED has a mode, and each mode keeps its own colour/brightness settings
+(exactly like the BIOS "Secondary Power Settings" page):
+  off           LED disabled
+  power-state   on while running (S0 settings)
+  hdd           lights on disk activity (BIOS: "HDD Activity LED")
+  software      fixed colour/effect chosen by software (this tool)
+
+The BIOS rewrites the mailbox from its setup values on every boot, so changes last
+until the next reboot.
+
+Safety: writing physical memory at the wrong address can hang a machine, so before
+touching /dev/mem this tool checks that (1) the board is an Intel NUC8BEB with a BECFL
+BIOS, (2) the DSDT declares the mailbox at exactly the address and size used here, and
+(3) the LED mode bytes hold valid values. It refuses to run if any check fails. Other
+NUC models need their own addresses worked out from their DSDT first.
+
+  sudo nuc-led status
+  sudo nuc-led --led rgb set --mode software --color green --blink breathing --freq 3
+  sudo nuc-led --led rgb set --color red          # change colour of the current mode
+  sudo nuc-led --led rgb set --mode hdd           # back to the BIOS default
+  sudo nuc-led --led rgb demo                     # cycle colour codes, then restore
+"""
+import argparse
+import mmap
+import os
+import struct
+import sys
+import time
+
+BASE = 0xFE410500  # H2RA in the DSDT
+PAGE = BASE & ~0xFFF
+OFF = BASE - PAGE
+
+MODES = {"off": 0, "power-state": 1, "hdd": 2, "software": 3}
+MODE_NAMES = {v: k for k, v in MODES.items()}
+BLINK = {"solid": 0, "breathing": 1, "pulsing": 2, "strobing": 3}  # stored as 1 << n
+BLINK_NAMES = {1 << v: k for k, v in BLINK.items()}
+
+# Mailbox layout, from Field (EH2R ...) in the DSDT and checked against the values the
+# BIOS writes for the settings on its setup page.
+LEDS = {
+    "power": {
+        "mode": 0x30,
+        "groups": {
+            "power-state": {"brightness": 0x40, "blink": 0x41, "freq": 0x42, "color": 0x43},
+            "sleep":       {"brightness": 0x44, "blink": 0x45, "freq": 0x46, "color": 0x47},
+            "hdd":         {"brightness": 0x48, "color": 0x49, "behavior": 0x4A},
+            "software":    {"brightness": 0x4B, "blink": 0x4C, "freq": 0x4D, "color": 0x4E},
+        },
+        "colors": {"off": 0, "blue": 1, "amber": 2},
+    },
+    "rgb": {
+        "mode": 0x31,
+        "groups": {
+            "power-state": {"brightness": 0x50, "blink": 0x51, "freq": 0x52, "color": 0x53},
+            "sleep":       {"brightness": 0x54, "blink": 0x55, "freq": 0x56, "color": 0x57},
+            "hdd":         {"brightness": 0x58, "color": 0x59, "behavior": 0x5A},
+            "software":    {"brightness": 0x5B, "blink": 0x5C, "freq": 0x5D, "color": 0x5E},
+        },
+        "colors": {"off": 0, "cyan": 1, "magenta": 2, "yellow": 3, "blue": 4,
+                   "red": 5, "green": 6, "white": 7},
+    },
+    # Front-panel HDD LED (BIOS: "HDD LED"). The DSDT puts its hdd/software fields one
+    # byte later (Offset 0x69), but the EC uses the same layout as the other LEDs:
+    # software settings at +0x6B were confirmed on hardware.
+    "hdd": {
+        "mode": 0x32,
+        "groups": {
+            "power-state": {"brightness": 0x60, "blink": 0x61, "freq": 0x62, "color": 0x63},
+            "sleep":       {"brightness": 0x64, "blink": 0x65, "freq": 0x66, "color": 0x67},
+            "hdd":         {"brightness": 0x68, "color": 0x69, "behavior": 0x6A},
+            "software":    {"brightness": 0x6B, "blink": 0x6C, "freq": 0x6D, "color": 0x6E},
+        },
+        # Own palette, seen on hardware 2026-12-03 (4 and 5 both looked amber).
+        "colors": {"off": 0, "blue": 1, "red": 2, "green": 3, "amber": 4,
+                   "yellow": 5, "purple": 6, "pink": 7},
+    },
+}
+
+
+SUPPORTED_BOARD = ("Intel Corporation", "NUC8BEB")  # all Bean Canyon NUC8i3/i5/i7BE
+SUPPORTED_BIOS = "BECFL"
+MAILBOX_LEN = 0x100
+# AML the BECFL BIOS uses for the mailbox:
+#   OperationRegion (EH2R, SystemMemory, H2RA, H2RL)
+#   Name (H2RA, 0xFE410500)   Name (H2RL, 0x0100)
+DSDT_SIGNATURES = (
+    b"\x5b\x80EH2R\x00H2RAH2RL",
+    b"\x08H2RA\x0c" + struct.pack("<I", BASE),
+    b"\x08H2RL\x0b" + struct.pack("<H", MAILBOX_LEN),
+)
+
+
+def _dmi(field):
+    try:
+        with open(f"/sys/class/dmi/id/{field}") as f:
+            return f.read().strip()
+    except OSError:
+        return "?"
+
+
+def safety_check():
+    """Refuse to touch /dev/mem unless this is the board the offsets were mapped on."""
+    vendor, board, bios = _dmi("board_vendor"), _dmi("board_name"), _dmi("bios_version")
+    if (vendor, board) != SUPPORTED_BOARD or not bios.startswith(SUPPORTED_BIOS):
+        sys.exit(f"nuc-led: unsupported board '{vendor} {board}', BIOS '{bios}'.\n"
+                 f"Only the Intel NUC8 Bean Canyon ({SUPPORTED_BOARD[1]}, {SUPPORTED_BIOS} BIOS) "
+                 "is supported; on other boards the mailbox address is unknown and writing "
+                 "it could hang the machine.")
+    try:
+        with open("/sys/firmware/acpi/tables/DSDT", "rb") as f:
+            dsdt = f.read()
+    except OSError as e:
+        sys.exit(f"nuc-led: cannot read the DSDT to verify the mailbox address: {e}")
+    if not all(sig in dsdt for sig in DSDT_SIGNATURES):
+        sys.exit(f"nuc-led: this BIOS's DSDT does not declare the LED mailbox at "
+                 f"{BASE:#x} (length {MAILBOX_LEN:#x}); refusing to write memory.")
+
+
+class Mailbox:
+    def __init__(self):
+        if os.geteuid() != 0:
+            sys.exit("nuc-led: needs root (run with sudo)")
+        safety_check()
+        fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+        self.m = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED,
+                           mmap.PROT_READ | mmap.PROT_WRITE, offset=PAGE)
+        os.close(fd)
+        bad = [f"+{led['mode']:#04x}={self[led['mode']]}" for led in LEDS.values()
+               if self[led["mode"]] not in MODES.values()]
+        if bad:
+            self.m.close()
+            sys.exit(f"nuc-led: mailbox at {BASE:#x} holds unexpected LED mode values "
+                     f"({', '.join(bad)}); refusing to write.")
+
+    def __getitem__(self, o):
+        return self.m[OFF + o]
+
+    def __setitem__(self, o, v):
+        self.m[OFF + o] = v
+
+
+def fmt_group(mb, led, g):
+    names = {v: k for k, v in led["colors"].items()}
+    parts = []
+    for field, off in g.items():
+        v = mb[off]
+        if field == "color":
+            parts.append(f"color={names.get(v, f'code {v}')}")
+        elif field == "brightness":
+            parts.append(f"brightness={v}%")
+        elif field == "blink":
+            parts.append(f"blink={BLINK_NAMES.get(v, hex(v))}")
+        elif field == "freq":
+            parts.append(f"freq={v / 10:.1f}Hz")
+        else:
+            parts.append(f"{field}={v}")
+    return ", ".join(parts)
+
+
+def describe(mb, name):
+    led = LEDS[name]
+    mode = MODE_NAMES.get(mb[led["mode"]], f"code {mb[led['mode']]}")
+    print(f"{name} LED: mode={mode}")
+    for gname, g in led["groups"].items():
+        mark = "*" if gname == mode else " "
+        print(f"  {mark} {gname:12} {fmt_group(mb, led, g)}")
+
+
+def color_code(led, s):
+    if s in led["colors"]:
+        return led["colors"][s]
+    if s.isdigit() and 0 <= int(s) <= 255:
+        return int(s)
+    sys.exit(f"nuc-led: colour must be one of {', '.join(led['colors'])} or a raw code 0-255")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--led", default="power", choices=LEDS)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status", help="show mode and settings of every mode (* = active)")
+    s = sub.add_parser("set", help="change mode and/or settings (only what you pass)")
+    s.add_argument("--mode", choices=MODES)
+    s.add_argument("--group", choices=["power-state", "sleep", "hdd", "software"],
+                   help="which mode's settings to change (default: the active mode)")
+    s.add_argument("--color", help="power: off/blue/amber; rgb: off/cyan/magenta/yellow/"
+                                   "blue/red/green/white; hdd: off/blue/red/green/amber/"
+                                   "yellow/purple/pink; or a raw code")
+    s.add_argument("--brightness", type=int, choices=range(0, 101), metavar="0-100")
+    s.add_argument("--blink", choices=BLINK)
+    s.add_argument("--freq", type=int, choices=range(1, 11), metavar="1-10",
+                   help="blink frequency in tenths of a Hz")
+    d = sub.add_parser("demo", help="cycle colour codes in the active mode, then restore")
+    d.add_argument("--max", type=int, default=7)
+    d.add_argument("--seconds", type=float, default=3)
+    args = p.parse_args()
+
+    mb = Mailbox()
+    led = LEDS[args.led]
+
+    if args.cmd == "status":
+        for name in LEDS:
+            describe(mb, name)
+        return
+
+    if args.cmd == "set" and args.mode is not None:
+        mb[led["mode"]] = MODES[args.mode]
+    mode = MODE_NAMES.get(mb[led["mode"]])
+    gname = getattr(args, "group", None) or mode
+    if gname not in led["groups"]:
+        if args.cmd == "set" and not any(v is not None for v in
+                                         (args.color, args.brightness, args.blink, args.freq)):
+            describe(mb, args.led)
+            return
+        sys.exit(f"nuc-led: LED is in mode '{mode}', which has no settings; pass --mode or --group")
+    g = led["groups"][gname]
+
+    if args.cmd == "set":
+        changes = {"color": None if args.color is None else color_code(led, args.color),
+                   "brightness": args.brightness,
+                   "blink": None if args.blink is None else 1 << BLINK[args.blink],
+                   "freq": args.freq}
+        for field, val in changes.items():
+            if val is None:
+                continue
+            if field not in g:
+                sys.exit(f"nuc-led: the '{gname}' mode has no {field} setting")
+            mb[g[field]] = val
+        describe(mb, args.led)
+    elif args.cmd == "demo":
+        names = {v: k for k, v in led["colors"].items()}
+        saved = mb[g["color"]]
+        try:
+            for code in range(args.max + 1):
+                print(f"{gname} colour code {code} ({names.get(code, '?')})", flush=True)
+                mb[g["color"]] = code
+                time.sleep(args.seconds)
+        finally:
+            mb[g["color"]] = saved
+            print(f"restored colour code {saved}")
+
+
+if __name__ == "__main__":
+    main()

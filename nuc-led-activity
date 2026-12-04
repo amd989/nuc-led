@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Software disk-activity light for the Intel NUC8 Bean Canyon LEDs.
+
+The NUC's hardware "HDD Activity" LED mode only sees the chipset SATA port. If the
+disks sit on an add-on SATA card or USB it never lights, so this daemon watches
+/proc/diskstats instead and flashes the chosen LEDs (in software mode) through the
+same BIOS->EC mailbox that `nuc-led` uses.
+
+Reading /proc/diskstats never touches the disks, so spun-down drives stay asleep.
+
+  nuc-led-activity                                # front HDD LED + RGB header, cyan
+  nuc-led-activity --color red
+  nuc-led-activity --leds hdd --color white --idle-color blue --idle-brightness 5
+  nuc-led-activity --disks sda,sdb
+  nuc-led-activity --usb                          # include USB disks too
+
+On exit (SIGTERM/SIGINT) the LEDs' original settings are restored.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+
+def load_nuc_led():
+    # nuc-led lives next to this script (both are installed to the same directory).
+    path = Path(__file__).resolve().with_name("nuc-led")
+    loader = importlib.machinery.SourceFileLoader("nuc_led", str(path))
+    spec = importlib.util.spec_from_loader("nuc_led", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def default_disks(usb=False):
+    """Whole disks that are not loop, ram, zram, device-mapper or md (nor USB unless usb=True)."""
+    disks = []
+    for dev in sorted(Path("/sys/block").iterdir()):
+        name = dev.name
+        if name.startswith(("loop", "ram", "zram", "dm-", "md", "sr")):
+            continue
+        target = os.path.realpath(dev / "device") if (dev / "device").exists() else ""
+        if not target or ("/usb" in target and not usb):
+            continue
+        disks.append(name)
+    return disks
+
+
+def read_activity(disks):
+    """Sum of completed reads+writes and in-flight I/Os for the given disks."""
+    total, inflight = 0, 0
+    with open("/proc/diskstats") as f:
+        for line in f:
+            p = line.split()
+            if len(p) > 11 and p[2] in disks:
+                total += int(p[3]) + int(p[7])
+                inflight += int(p[11])
+    return total, inflight
+
+
+def main():
+    nl = load_nuc_led()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--leds", default="hdd,rgb", help="comma list of: " + ",".join(nl.LEDS))
+    ap.add_argument("--disks", help="comma list of disks to watch (default: all non-USB disks)")
+    ap.add_argument("--usb", action="store_true", help="also watch USB disks (e.g. the boot stick)")
+    ap.add_argument("--color", default="cyan", help="colour while active")
+    ap.add_argument("--brightness", type=int, default=100, help="brightness while active (0-100)")
+    ap.add_argument("--idle-color", default="off", help="colour while idle (default off)")
+    ap.add_argument("--idle-brightness", type=int, default=0, help="brightness while idle")
+    ap.add_argument("--interval", type=float, default=0.05, help="poll interval in seconds")
+    ap.add_argument("--hold", type=float, default=0.08, help="minimum on-time per flash, seconds")
+    args = ap.parse_args()
+
+    leds = [x for x in args.leds.split(",") if x]
+    for name in leds:
+        if name not in nl.LEDS:
+            sys.exit(f"nuc-led-activity: unknown LED '{name}'")
+    disks = set(args.disks.split(",")) if args.disks else set(default_disks(args.usb))
+    if not disks:
+        sys.exit("nuc-led-activity: no disks to watch")
+
+    mb = nl.Mailbox()
+    # Per-LED software-mode addresses and the on/off values to write.
+    targets = []
+    for name in leds:
+        led = nl.LEDS[name]
+        g = led["groups"]["software"]
+        on = (nl.color_code(led, args.color), args.brightness)
+        off = (nl.color_code(led, args.idle_color), args.idle_brightness)
+        saved = {o: mb[o] for o in [led["mode"], *g.values()]}
+        targets.append((led, g, on, off, saved))
+
+    def apply_base():
+        for led, g, _on, off, _saved in targets:
+            mb[g["blink"]] = 1  # solid
+            mb[g["freq"]] = 5
+            mb[g["color"]], mb[g["brightness"]] = off
+            mb[led["mode"]] = nl.MODES["software"]
+
+    def show(state):
+        for _led, g, on, off, _saved in targets:
+            mb[g["color"]], mb[g["brightness"]] = on if state else off
+
+    def restore(*_):
+        for _led, _g, _on, _off, saved in targets:
+            for o, v in saved.items():
+                mb[o] = v
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, restore)
+    signal.signal(signal.SIGINT, restore)
+
+    print(f"watching {', '.join(sorted(disks))}; LEDs: {', '.join(leds)}", flush=True)
+    apply_base()
+    last_total, _ = read_activity(disks)
+    lit, lit_since, last_check = False, 0.0, time.monotonic()
+    while True:
+        time.sleep(args.interval)
+        now = time.monotonic()
+        total, inflight = read_activity(disks)
+        active = total != last_total or inflight > 0
+        last_total = total
+        if active and not lit:
+            show(True)
+            lit, lit_since = True, now
+        elif not active and lit and now - lit_since >= args.hold:
+            show(False)
+            lit = False
+        # The BIOS rewrites the mailbox after resume from sleep: re-assert every 5s.
+        if now - last_check > 5:
+            last_check = now
+            if any(mb[led["mode"]] != nl.MODES["software"] for led, *_ in targets):
+                apply_base()
+                lit = False
+
+
+if __name__ == "__main__":
+    main()
