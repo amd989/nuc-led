@@ -30,7 +30,7 @@ The `hdd` palette was mapped by eye: codes 4 and 5 both look amber. The `rgb` pa
 Requires Python 3, root, and a kernel that allows `/dev/mem` access to that address (stock Debian kernels do).
 
 ```bash
-git clone https://github.com/<you>/nuc-led
+git clone https://github.com/amd989/nuc-led
 cd nuc-led
 sudo ./install.sh
 ```
